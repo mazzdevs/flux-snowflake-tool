@@ -17,6 +17,8 @@ pub enum GuardError {
     NotAllowed(String),
     Forbidden(String),
     Mutating(String),
+    ObjectNotAllowed(String),
+    Incomplete,
 }
 
 impl GuardError {
@@ -26,10 +28,14 @@ impl GuardError {
             GuardError::MultipleStatements => "only one statement is allowed".into(),
             GuardError::Unterminated => "unterminated string, quoted name or comment".into(),
             GuardError::NotAllowed(w) => format!(
-                "`{w}` statements are not allowed; query accepts SELECT, WITH, SHOW, DESCRIBE and EXPLAIN"
+                "`{w}` statements are not allowed here; query accepts SELECT, WITH, SHOW, DESCRIBE and EXPLAIN, exec accepts INSERT, UPDATE, DELETE, MERGE, CREATE, ALTER, DROP and TRUNCATE"
             ),
             GuardError::Forbidden(w) => {
-                format!("the keyword `{w}` is not allowed in a read-only query")
+                format!("the keyword `{w}` is not allowed in this statement")
+            }
+            GuardError::Incomplete => "the statement has no target object".into(),
+            GuardError::ObjectNotAllowed(o) => {
+                format!("exec supports tables, views, schemas and sequences, not `{o}`")
             }
             GuardError::Mutating(w) => {
                 format!("`{w}` can change state: SYSTEM$ calls and sequence NEXTVAL are refused")
@@ -38,8 +44,15 @@ impl GuardError {
     }
 }
 
-/// Returns the statement without a trailing semicolon, or why it was refused.
-pub fn read_only(sql: &str) -> Result<String, GuardError> {
+struct Scan {
+    words: Vec<String>,
+    quoted: Vec<String>,
+    statement: String,
+}
+
+/// Tokenizes one statement: lower-cased words outside strings and comments, lower-cased
+/// quoted names, and the text without a trailing semicolon.
+fn scan(sql: &str) -> Result<Scan, GuardError> {
     let chars: Vec<char> = sql.chars().collect();
     let mut i = 0;
     let mut words: Vec<String> = Vec::new();
@@ -117,7 +130,25 @@ pub fn read_only(sql: &str) -> Result<String, GuardError> {
     if content_after_semicolon {
         return Err(GuardError::MultipleStatements);
     }
-    let first = words.first().ok_or(GuardError::Empty)?;
+    if words.is_empty() {
+        return Err(GuardError::Empty);
+    }
+    let end = semicolon_at.unwrap_or(chars.len());
+    Ok(Scan {
+        words,
+        quoted,
+        statement: chars[..end].iter().collect::<String>().trim().to_string(),
+    })
+}
+
+/// Returns the statement without a trailing semicolon, or why it was refused.
+pub fn read_only(sql: &str) -> Result<String, GuardError> {
+    let Scan {
+        words,
+        quoted,
+        statement,
+    } = scan(sql)?;
+    let first = &words[0];
     if !FIRST_WORDS.contains(&first.as_str()) {
         return Err(GuardError::NotAllowed(first.clone()));
     }
@@ -128,8 +159,116 @@ pub fn read_only(sql: &str) -> Result<String, GuardError> {
     if let Some(w) = words.iter().chain(&quoted).find(|w| is_state_changing(w)) {
         return Err(GuardError::Mutating(w.clone()));
     }
-    let end = semicolon_at.unwrap_or(chars.len());
-    Ok(chars[..end].iter().collect::<String>().trim().to_string())
+    Ok(statement)
+}
+
+const WRITE_FIRST_WORDS: [&str; 8] = [
+    "insert", "update", "delete", "merge", "create", "alter", "drop", "truncate",
+];
+const WRITE_OBJECTS: [&str; 4] = ["table", "view", "schema", "sequence"];
+const CREATE_MODIFIERS: [&str; 14] = [
+    "or",
+    "replace",
+    "temp",
+    "temporary",
+    "transient",
+    "local",
+    "global",
+    "volatile",
+    "secure",
+    "materialized",
+    "recursive",
+    "if",
+    "not",
+    "exists",
+];
+const WRITE_REFUSED: [&str; 6] = ["grant", "revoke", "call", "copy", "execute", "undrop"];
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct WriteStatement {
+    pub sql: String,
+    pub kind: String,
+    /// Why this statement needs `--allow-destructive`, when it does.
+    pub destructive: Option<&'static str>,
+}
+
+/// Accepts one data-change or table/view/schema/sequence statement for `exec`. Statements that
+/// can lose data are returned flagged so the caller can require an explicit opt-in.
+pub fn write_statement(sql: &str) -> Result<WriteStatement, GuardError> {
+    let Scan {
+        words,
+        quoted,
+        statement,
+    } = scan(sql)?;
+    let verb = words[0].clone();
+    if !WRITE_FIRST_WORDS.contains(&verb.as_str()) {
+        return Err(GuardError::NotAllowed(verb));
+    }
+    if let Some(w) = words.iter().find(|w| WRITE_REFUSED.contains(&w.as_str())) {
+        return Err(GuardError::Forbidden(w.clone()));
+    }
+    if let Some(w) = words
+        .iter()
+        .chain(&quoted)
+        .find(|w| w.starts_with("system$"))
+    {
+        return Err(GuardError::Mutating(w.clone()));
+    }
+    let has = |w: &str| words.iter().any(|x| x == w);
+    let mut kind = verb.to_uppercase();
+    let mut destructive = None;
+    match verb.as_str() {
+        "create" | "alter" | "drop" | "truncate" => {
+            let object = if verb == "truncate" {
+                "table".to_string()
+            } else {
+                words[1..]
+                    .iter()
+                    .find(|w| !CREATE_MODIFIERS.contains(&w.as_str()))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            if !WRITE_OBJECTS.contains(&object.as_str()) {
+                return Err(GuardError::ObjectNotAllowed(object));
+            }
+            let named = if verb == "truncate" {
+                words.len() > 1
+            } else {
+                words[1..]
+                    .iter()
+                    .position(|w| *w == object)
+                    .is_some_and(|at| at + 2 < words.len())
+            };
+            if !named {
+                return Err(GuardError::Incomplete);
+            }
+            kind = format!("{} {}", verb.to_uppercase(), object.to_uppercase());
+            if verb == "drop" {
+                destructive = Some("DROP removes the object and its data");
+            } else if verb == "truncate" {
+                destructive = Some("TRUNCATE removes every row");
+            } else if verb == "create" && has("replace") {
+                destructive = Some("CREATE OR REPLACE discards the existing object");
+            } else if verb == "alter" && (has("drop") || has("swap") || has("rename")) {
+                destructive = Some("this ALTER drops, swaps or renames");
+            }
+        }
+        "insert" if has("overwrite") => {
+            destructive = Some("INSERT OVERWRITE replaces the table's rows");
+        }
+        "update" | "delete" if !has("where") => {
+            destructive = Some("no WHERE clause: every row is changed");
+        }
+        "merge" if has("delete") => {
+            destructive = Some("MERGE can delete rows");
+        }
+        _ => {}
+    }
+    Ok(WriteStatement {
+        sql: statement,
+        kind,
+        destructive,
+    })
 }
 
 fn is_state_changing(word: &str) -> bool {

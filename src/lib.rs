@@ -45,6 +45,18 @@ enum Command {
         #[command(flatten)]
         common: Common,
     },
+    /// Run one data-change statement (INSERT, UPDATE, DELETE, MERGE, CREATE/ALTER/DROP TABLE, VIEW, SCHEMA, SEQUENCE, TRUNCATE) to load mock data. Shows what it would do unless --execute is given
+    Exec {
+        sql: String,
+        /// Actually send the statement; without it nothing is sent
+        #[arg(long)]
+        execute: bool,
+        /// Allow statements that can lose data: DROP, TRUNCATE, CREATE OR REPLACE, INSERT OVERWRITE, UPDATE/DELETE without WHERE
+        #[arg(long)]
+        allow_destructive: bool,
+        #[command(flatten)]
+        common: Common,
+    },
     /// List what the configured role can see
     List {
         #[command(subcommand)]
@@ -139,19 +151,87 @@ pub fn run(
                 sql
             };
             match guard::read_only(&sql) {
-                Ok(statement) => execute(&config, statement, &common, rt, out, err),
+                Ok(statement) => execute(&config, statement, &common, false, rt, out, err),
                 Err(e) => {
                     let _ = writeln!(err, "refused: {}", e.message());
                     2
                 }
             }
         }
+        Command::Exec {
+            sql,
+            execute: send,
+            allow_destructive,
+            common,
+        } => {
+            let sql = if sql == "-" {
+                match read_sql(stdin) {
+                    Ok(s) => s,
+                    Err(msg) => {
+                        let _ = writeln!(err, "error: {msg}");
+                        return 2;
+                    }
+                }
+            } else {
+                sql
+            };
+            let Some(database) = common.database.clone() else {
+                let _ = writeln!(
+                    err,
+                    "error: exec needs an explicit --database; it never falls back to SNOWFLAKE_DEV_DATABASE"
+                );
+                return 2;
+            };
+            if let Err(e) = guard::context_name(&database) {
+                let _ = writeln!(err, "error: {e}");
+                return 2;
+            }
+            let statement = match guard::write_statement(&sql) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = writeln!(err, "refused: {}", e.message());
+                    return 2;
+                }
+            };
+            if let Some(reason) = statement.destructive
+                && !allow_destructive
+            {
+                let _ = writeln!(
+                    err,
+                    "refused: {reason}; add --allow-destructive if that is intended"
+                );
+                return 2;
+            }
+            if !send {
+                let _ = writeln!(
+                    out,
+                    "dry run, nothing sent: {} on database {}{}{}\n{}\nadd --execute to run it",
+                    statement.kind,
+                    database,
+                    common
+                        .schema
+                        .as_ref()
+                        .map_or(String::new(), |s| format!(", schema {s}")),
+                    if statement.destructive.is_some() {
+                        " (destructive, allowed)"
+                    } else {
+                        ""
+                    },
+                    statement.sql
+                );
+                return 0;
+            }
+            let Some(config) = need_config(&report, config, err) else {
+                return 2;
+            };
+            execute(&config, statement.sql, &common, true, rt, out, err)
+        }
         Command::List { what, common } => {
             let Some(config) = need_config(&report, config, err) else {
                 return 2;
             };
             match list_sql(&what, &common, &config) {
-                Ok(sql) => execute(&config, sql, &common, rt, out, err),
+                Ok(sql) => execute(&config, sql, &common, false, rt, out, err),
                 Err(msg) => {
                     let _ = writeln!(err, "error: {msg}");
                     2
@@ -294,6 +374,7 @@ fn live_check(client: &Client, config: &Config, check_database: bool) -> (Vec<St
         },
         schema: None,
         timeout_secs: 30,
+        retry: true,
         parameters: vec![("QUERY_TAG", "flux-snowflake-tool check".into())],
     };
     let rows = match client.execute(&statement) {
@@ -385,6 +466,7 @@ fn execute(
     config: &Config,
     sql: String,
     common: &Common,
+    write: bool,
     rt: &Runtime,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -419,8 +501,17 @@ fn execute(
         database,
         schema,
         timeout_secs: common.timeout,
+        retry: !write,
         parameters: vec![
-            ("QUERY_TAG", "flux-snowflake-tool".into()),
+            (
+                "QUERY_TAG",
+                if write {
+                    "flux-snowflake-tool exec"
+                } else {
+                    "flux-snowflake-tool"
+                }
+                .into(),
+            ),
             ("MULTI_STATEMENT_COUNT", "1".into()),
             ("ROWS_PER_RESULTSET", (common.limit + 1).to_string()),
         ],
@@ -445,6 +536,12 @@ fn execute(
         Err(f) => {
             for line in f.lines(true) {
                 let _ = writeln!(err, "{}", line.replacen("live: FAIL", "FAIL", 1));
+            }
+            if write && f.outcome_unknown() {
+                let _ = writeln!(
+                    err,
+                    "outcome unknown: the statement may or may not have run, and it was not retried. Check the data before running it again"
+                );
             }
             3
         }
