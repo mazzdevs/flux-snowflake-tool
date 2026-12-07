@@ -4,6 +4,10 @@ A small, static CLI that talks to Snowflake from a Flux/VAPE instance using the 
 
 It replaces the Python checker in the `flux-snowflake-env` skill and adds read-only queries and a schema browser.
 
+## Differences from the Python checker
+
+This is not a line-for-line port. A malformed `SNOWFLAKE_PRIVATE_KEY_PEM` is an error even when the selected `SNOWFLAKE_PRIVATE_KEY_B64_DER` is valid, so a broken unused variable is reported instead of ignored. `query` and `list` do not exist in the Python checker.
+
 ## Commands
 
 ```sh
