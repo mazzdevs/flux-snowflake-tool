@@ -86,11 +86,11 @@ flux-snowflake-tool exec "insert into mock_orders values (1, 9.99), (2, 19.50)" 
 ```
 
 - **Dry run first.** Without `--execute` nothing is sent, no credentials are needed, and the statement kind, target database and text are printed.
-- **Explicit target.** `--database` is required. Nothing is written to a default.
-- **Destructive statements need `--allow-destructive`**: `DROP`, `TRUNCATE`, `CREATE OR REPLACE`, `INSERT OVERWRITE`, `UPDATE` or `DELETE` without `WHERE`, `MERGE ... DELETE`, and `ALTER` that drops, swaps or renames.
+- **Explicit session context, not a fence.** `--database` is required and nothing is written to a default, but it only sets the session context. Fully qualified names in the SQL can write to any other database the role may write to, and the dry run says so.
+- **Destructive statements need `--allow-destructive`**: `DROP`, `TRUNCATE`, `CREATE OR REPLACE`, `INSERT OVERWRITE`, `UPDATE` or `DELETE` without a `WHERE` on the statement itself (a `WHERE` inside a subquery does not count), `MERGE ... DELETE`, and `ALTER` that drops, swaps or renames.
 - **Refused always:** `GRANT`, `REVOKE`, `CALL`, `COPY`, `EXECUTE`, `UNDROP`, `SYSTEM$` functions, multiple statements, and any `CREATE`/`ALTER`/`DROP` of something other than a table, view, schema or sequence (users, roles, warehouses, databases, stages, functions, procedures, tasks, integrations). `ALTER SESSION` is refused too.
-- **Never retried.** A failed write is not sent twice. If the outcome is unknown (network error, timeout, still running, unreadable response), the tool says so; check the data before running it again.
-- **Not a security boundary.** The scan is a client-side guard. It cannot see what a user-defined function does, and it does not know what your role may touch. Use a role whose write grants cover only what you intend. Statements carry `QUERY_TAG=flux-snowflake-tool exec`.
+- **Never retried.** A failed write is not sent twice. If the outcome is unknown (network error, timeout, HTTP 408 or 5xx, still running, unreadable response), the tool says so; check the data before running it again.
+- **Not a security boundary.** The scan is a heuristic: it cannot judge how selective a `WHERE` is (`WHERE 1=1` passes). It cannot see what a user-defined function does, and it does not know what your role may touch. Use a role whose write grants cover only what you intend. Statements carry `QUERY_TAG=flux-snowflake-tool exec`.
 
 ## Safety properties
 

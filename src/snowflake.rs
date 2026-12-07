@@ -114,7 +114,7 @@ impl Client<'_> {
                 }
                 Ok(reply) => return parse(reply.status, &reply.body),
             }
-            if attempt == 1 {
+            if attempt < attempts {
                 std::thread::sleep(self.retry_delay);
             }
         }
@@ -224,7 +224,7 @@ impl Failure {
     pub fn outcome_unknown(&self) -> bool {
         match self {
             Failure::Network(_) | Failure::Unfinished | Failure::Shape => true,
-            Failure::Http { status, .. } => *status >= 500,
+            Failure::Http { status, .. } => *status >= 500 || *status == 408,
             Failure::Redirect(_) => false,
         }
     }
@@ -320,9 +320,9 @@ fn hint(status: u16, code: &str, message: &str) -> Option<&'static str> {
             "access was refused; a Snowflake network policy may block this IP, or the user is disabled",
         ),
         404 => Some("the host answered 404; SNOWFLAKE_ACCOUNT is probably wrong"),
-        429 | 500 | 502 | 503 | 504 => Some(
-            "Snowflake or the network is throttling or unavailable; one retry was already made",
-        ),
+        429 | 500 | 502 | 503 | 504 => {
+            Some("Snowflake or the network is throttling or unavailable; wait before trying again")
+        }
         _ => None,
     }
 }
