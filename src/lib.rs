@@ -274,7 +274,13 @@ fn live_check(client: &Client, config: &Config, check_database: bool) -> (Vec<St
         "SELECT 1, CURRENT_VERSION(), {}",
         checks
             .iter()
-            .map(|(_, e, _)| format!("UPPER({e}) = UPPER(?)"))
+            .map(|(name, e, _)| {
+                if *name == "database" {
+                    format!("{e} = ?")
+                } else {
+                    format!("UPPER({e}) = UPPER(?)")
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ")
     );
@@ -282,7 +288,7 @@ fn live_check(client: &Client, config: &Config, check_database: bool) -> (Vec<St
         sql,
         bindings: checks.iter().map(|(_, _, v)| (*v).clone()).collect(),
         database: if check_database {
-            config.database.as_ref().map(|d| d.to_uppercase())
+            config.database.clone()
         } else {
             None
         },
@@ -355,7 +361,8 @@ fn list_sql(what: &ListWhat, common: &Common, config: &Config) -> Result<String,
     let database = || -> Result<String, String> {
         match (&common.database, &config.database) {
             (Some(d), _) => guard::identifier(d),
-            (None, Some(d)) if env::is_plain_identifier(d) => Ok(d.clone()),
+            // The environment value is the exact stored name, so refer to it case-sensitively.
+            (None, Some(d)) if env::is_plain_identifier(d) => Ok(format!("\"{d}\"")),
             _ => Err("a database is needed: pass --database or set SNOWFLAKE_DEV_DATABASE".into()),
         }
     };
@@ -386,9 +393,7 @@ fn execute(
         |value: &Option<String>, fallback: Option<&String>| -> Result<Option<String>, String> {
             match value {
                 Some(v) => guard::context_name(v).map(Some),
-                None => Ok(fallback
-                    .filter(|d| env::is_plain_identifier(d))
-                    .map(|d| d.to_uppercase())),
+                None => Ok(fallback.filter(|d| env::is_plain_identifier(d)).cloned()),
             }
         };
     let (database, schema) = match (

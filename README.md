@@ -68,7 +68,7 @@ Names only; values are never printed.
 | `SNOWFLAKE_PRIVATE_KEY_B64_DER` | one key | Base64 of the unencrypted PKCS8 DER key, on one line. Wins when both are set. |
 | `SNOWFLAKE_PRIVATE_KEY_PEM` | one key | Unencrypted PKCS8 PEM. Lost or `\n`-escaped line breaks are repaired with a warning. |
 | `SNOWFLAKE_ROLE`, `SNOWFLAKE_WAREHOUSE` | no | Sent with every request. |
-| `SNOWFLAKE_DEV_DATABASE` | no | Default database context for `query` and `list`; required by `--check-database`. |
+| `SNOWFLAKE_DEV_DATABASE` | no | Default database context for `query` and `list`; required by `--check-database`. Used as the exact, case-sensitive stored name (never upper-cased); `list` quotes it in SQL. |
 
 `check` catches missing, empty, quoted and multi-line values, a URL in the account, PKCS1 or encrypted or EC or public keys, base64 of PEM text, two key variables that hold different keypairs, near-miss variable names such as `snowflake_user`, and `SNOWFLAKE_*` variables this tool does not read.
 

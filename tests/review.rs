@@ -192,15 +192,53 @@ fn list_sql_keeps_sql_quoting_while_context_is_unquoted() {
 }
 
 #[test]
-fn default_database_from_env_is_folded_like_snowflake() {
+fn env_default_database_keeps_its_exact_case_everywhere() {
+    let env = env_with(&[("SNOWFLAKE_DEV_DATABASE", Some("MixedDb"))]);
+
     let fake = Fake::with(vec![Fake::ok(&meta(&["A"], Some(1), 1, r#"[["1"]]"#))]);
-    let (code, _, _) = go(
-        &["query", "select 1"],
-        &env_with(&[("SNOWFLAKE_DEV_DATABASE", Some("some_db"))]),
-        &fake,
-    );
-    assert_eq!(code, 0);
-    assert_eq!(fake.last_body()["database"], "SOME_DB");
+    let (code, _, err) = go(&["query", "select 1"], &env, &fake);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(fake.last_body()["database"], "MixedDb");
+
+    for (args, sql) in [
+        (
+            vec!["list", "schemas"],
+            "SHOW TERSE SCHEMAS IN DATABASE \"MixedDb\"",
+        ),
+        (
+            vec!["list", "tables"],
+            "SHOW TERSE TABLES IN DATABASE \"MixedDb\"",
+        ),
+        (
+            vec!["list", "tables", "--schema", "public"],
+            "SHOW TERSE TABLES IN SCHEMA \"MixedDb\".public",
+        ),
+    ] {
+        let fake = Fake::with(vec![Fake::ok(&meta(&["n"], Some(1), 1, r#"[["x"]]"#))]);
+        let (code, _, err) = go(&args, &env, &fake);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        let body = fake.last_body();
+        assert_eq!(body["statement"], sql);
+        assert_eq!(body["database"], "MixedDb", "{args:?}");
+        assert!(!body.to_string().contains("MIXEDDB"));
+    }
+}
+
+#[test]
+fn check_database_sends_the_exact_name_and_compares_case_sensitively() {
+    let env = env_with(&[("SNOWFLAKE_DEV_DATABASE", Some("MixedDb"))]);
+    let fake = Fake::with(vec![Fake::ok(
+        r#"{"data":[["1","9.9.9","true","true","true","true"]]}"#,
+    )]);
+    let (code, _, err) = go(&["check", "--check-database"], &env, &fake);
+    assert_eq!(code, 0, "{err}");
+    let body = fake.last_body();
+    assert_eq!(body["database"], "MixedDb");
+    assert_eq!(body["bindings"]["4"]["value"], "MixedDb");
+    let sql = body["statement"].as_str().unwrap();
+    assert!(sql.contains("CURRENT_DATABASE() = ?"), "{sql}");
+    assert!(!sql.contains("UPPER(CURRENT_DATABASE())"), "{sql}");
+    assert!(!body.to_string().contains("MIXEDDB"));
 }
 
 #[test]

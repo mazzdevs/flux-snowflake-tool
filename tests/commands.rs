@@ -95,7 +95,7 @@ fn check_database_adds_one_comparison_and_database_context() {
         body["statement"]
             .as_str()
             .unwrap()
-            .contains("UPPER(CURRENT_DATABASE()) = UPPER(?)")
+            .contains("CURRENT_DATABASE() = ?")
     );
     assert!(!body["statement"].as_str().unwrap().contains(DATABASE));
     assert_no_secrets(&out);
@@ -427,7 +427,7 @@ fn list_builds_fixed_statements() {
         (vec!["list", "databases"], "SHOW TERSE DATABASES"),
         (
             vec!["list", "schemas"],
-            "SHOW TERSE SCHEMAS IN DATABASE SOME_DB",
+            "SHOW TERSE SCHEMAS IN DATABASE \"SOME_DB\"",
         ),
         (
             vec!["list", "schemas", "--database", "OTHER"],
@@ -435,11 +435,11 @@ fn list_builds_fixed_statements() {
         ),
         (
             vec!["list", "tables"],
-            "SHOW TERSE TABLES IN DATABASE SOME_DB",
+            "SHOW TERSE TABLES IN DATABASE \"SOME_DB\"",
         ),
         (
             vec!["list", "tables", "--schema", "PUBLIC"],
-            "SHOW TERSE TABLES IN SCHEMA SOME_DB.PUBLIC",
+            "SHOW TERSE TABLES IN SCHEMA \"SOME_DB\".PUBLIC",
         ),
         (
             vec![
