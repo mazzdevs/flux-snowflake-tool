@@ -19,6 +19,8 @@ pub struct Statement {
     pub database: Option<String>,
     pub schema: Option<String>,
     pub timeout_secs: u32,
+    /// Allow one retry after a network error, 429 or 5xx. Never for statements that change data.
+    pub retry: bool,
     pub parameters: Vec<(&'static str, String)>,
 }
 
@@ -103,7 +105,8 @@ impl Client<'_> {
         let url = format!("https://{}/api/v2/statements", self.host);
         let payload = body.to_string();
         let mut last = Failure::Shape;
-        for attempt in 1..=2 {
+        let attempts = if st.retry { 2 } else { 1 };
+        for attempt in 1..=attempts {
             match self.transport.post(&url, &headers, &payload) {
                 Err(e) => last = Failure::Network(e),
                 Ok(reply) if matches!(reply.status, 429 | 500 | 502 | 503 | 504) => {
@@ -217,6 +220,15 @@ fn parse(status: u16, body: &str) -> Result<Rows, Failure> {
 }
 
 impl Failure {
+    /// True when the statement may have run even though the call failed.
+    pub fn outcome_unknown(&self) -> bool {
+        match self {
+            Failure::Network(_) | Failure::Unfinished | Failure::Shape => true,
+            Failure::Http { status, .. } => *status >= 500,
+            Failure::Redirect(_) => false,
+        }
+    }
+
     /// Fixed, value-free lines. The server message is shown only when `show_message` is set.
     pub fn lines(&self, show_message: bool) -> Vec<String> {
         match self {

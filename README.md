@@ -43,6 +43,8 @@ Run `check` first on a new instance. It proves the account resolves, the key is 
 ```sh
 flux-snowflake-tool check [--live] [--check-database]
 flux-snowflake-tool query <sql|-> [--limit 100] [--timeout 30] [--format table|json|csv] [--database D] [--schema S]
+flux-snowflake-tool exec <sql|-> --database D [--schema S] [--execute] [--allow-destructive] [--timeout 30]
+
 flux-snowflake-tool list databases
 flux-snowflake-tool list schemas [--database D]
 flux-snowflake-tool list tables  [--database D] [--schema S]
@@ -53,6 +55,7 @@ flux-snowflake-tool list columns <database.schema.table>
 |---|---|
 | `check` | Validates the variables offline and reports every problem at once, each with a fix. `--live` adds one `SELECT 1` round trip and compares role, warehouse and user. `--check-database` implies `--live` and confirms `SNOWFLAKE_DEV_DATABASE` is accepted as session context. |
 | `query` | Runs one read-only statement. `-` reads the statement from stdin. `--limit` 1..10000, `--timeout` 1..300 seconds. |
+| `exec` | Loads mock data: one `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, or `CREATE`/`ALTER`/`DROP` of a `TABLE`, `VIEW`, `SCHEMA` or `SEQUENCE`. **Dry run by default**: it prints what it would do and sends nothing until `--execute` is given. `--database` is required and never falls back to `SNOWFLAKE_DEV_DATABASE`. Any database the role can write to is allowed; the role's grants are the real limit. See [Writing data](#writing-data-exec). |
 | `list` | Fixed `SHOW`/`DESCRIBE` statements for databases, schemas, tables and columns. |
 
 Exit codes: `0` ok, `2` configuration, usage or refused statement, `3` Snowflake or network failure.
@@ -72,10 +75,27 @@ Names only; values are never printed.
 
 `check` catches missing, empty, quoted and multi-line values, a URL in the account, PKCS1 or encrypted or EC or public keys, base64 of PEM text, two key variables that hold different keypairs, near-miss variable names such as `snowflake_user`, and `SNOWFLAKE_*` variables this tool does not read.
 
+## Writing data (`exec`)
+
+`exec` exists to load mock data into a database such as a personal sandbox. It is separate from `query`, which stays read-only.
+
+```sh
+flux-snowflake-tool exec "create table if not exists mock_orders (id number, total number(10,2))" --database MYDB --schema MYSCHEMA
+flux-snowflake-tool exec "insert into mock_orders values (1, 9.99), (2, 19.50)" --database MYDB --schema MYSCHEMA          # dry run
+flux-snowflake-tool exec "insert into mock_orders values (1, 9.99), (2, 19.50)" --database MYDB --schema MYSCHEMA --execute
+```
+
+- **Dry run first.** Without `--execute` nothing is sent, no credentials are needed, and the statement kind, target database and text are printed.
+- **Explicit target.** `--database` is required. Nothing is written to a default.
+- **Destructive statements need `--allow-destructive`**: `DROP`, `TRUNCATE`, `CREATE OR REPLACE`, `INSERT OVERWRITE`, `UPDATE` or `DELETE` without `WHERE`, `MERGE ... DELETE`, and `ALTER` that drops, swaps or renames.
+- **Refused always:** `GRANT`, `REVOKE`, `CALL`, `COPY`, `EXECUTE`, `UNDROP`, `SYSTEM$` functions, multiple statements, and any `CREATE`/`ALTER`/`DROP` of something other than a table, view, schema or sequence (users, roles, warehouses, databases, stages, functions, procedures, tasks, integrations). `ALTER SESSION` is refused too.
+- **Never retried.** A failed write is not sent twice. If the outcome is unknown (network error, timeout, still running, unreadable response), the tool says so; check the data before running it again.
+- **Not a security boundary.** The scan is a client-side guard. It cannot see what a user-defined function does, and it does not know what your role may touch. Use a role whose write grants cover only what you intend. Statements carry `QUERY_TAG=flux-snowflake-tool exec`.
+
 ## Safety properties
 
 - Credentials stay in memory; nothing is written to disk. TLS verification is on, redirects are refused, and requests go only to the validated account host.
-- `query` accepts one `SELECT`, `WITH`, `SHOW`, `DESCRIBE` or `EXPLAIN` statement. A client-side scan refuses writes, DDL, `CALL`, multiple statements, `SYSTEM$` functions (for example `SYSTEM$CANCEL_QUERY`) and sequence `NEXTVAL`/`GETNEXTVAL`, however they are cased, quoted or commented, and the request also sets `MULTI_STATEMENT_COUNT=1`. **This is a guard, not a security boundary.** It cannot see side effects of user-defined or external functions, so use a role that only has read privileges.
+- `query` (read-only; see `exec` above for writes) accepts one `SELECT`, `WITH`, `SHOW`, `DESCRIBE` or `EXPLAIN` statement. A client-side scan refuses writes, DDL, `CALL`, multiple statements, `SYSTEM$` functions (for example `SYSTEM$CANCEL_QUERY`) and sequence `NEXTVAL`/`GETNEXTVAL`, however they are cased, quoted or commented, and the request also sets `MULTI_STATEMENT_COUNT=1`. **This is a guard, not a security boundary.** It cannot see side effects of user-defined or external functions, so use a role that only has read privileges.
 - A statement on stdin must be valid UTF-8 and at most 1 MiB; anything else is refused before any request is made.
 - Row output is capped (`--limit`) with `ROWS_PER_RESULTSET`, and the server cancels a statement after `--timeout` seconds. Only the first result partition is read: if the server reports more rows or partitions than were returned, every format says the result is PARTIAL (`"partial": true` and `"truncated": true` in JSON, a note on stderr for CSV) instead of presenting it as complete.
 - Requests carry `QUERY_TAG=flux-snowflake-tool` so they are easy to find in query history.
