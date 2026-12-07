@@ -23,10 +23,30 @@ fn printable(s: &str) -> String {
         .collect()
 }
 
-pub fn render(rows: &Rows, format: Format, truncated: bool) -> String {
+/// What was cut from the output, so every format can say so honestly.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Outcome {
+    pub over_limit: bool,
+    pub partial: bool,
+    pub reported_rows: Option<u64>,
+}
+
+impl Outcome {
+    pub fn truncated(&self) -> bool {
+        self.over_limit || self.partial
+    }
+}
+
+pub fn render(rows: &Rows, format: Format, outcome: Outcome) -> String {
     match format {
         Format::Json => {
-            let value = json!({"columns": rows.columns, "rows": rows.rows, "truncated": truncated});
+            let value = json!({
+                "columns": rows.columns,
+                "rows": rows.rows,
+                "truncated": outcome.truncated(),
+                "partial": outcome.partial,
+                "reported_rows": outcome.reported_rows,
+            });
             serde_json::to_string_pretty(&value).unwrap_or_default() + "\n"
         }
         Format::Csv => {
@@ -89,7 +109,7 @@ pub fn render(rows: &Rows, format: Format, truncated: bool) -> String {
                 cells
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| format!("{c:<w$}", w = widths[i]))
+                    .map(|(i, c)| format!("{c:<w$}", w = widths.get(i).copied().unwrap_or(0)))
                     .collect::<Vec<_>>()
                     .join(" | ")
                     .trim_end()
@@ -111,11 +131,26 @@ pub fn render(rows: &Rows, format: Format, truncated: bool) -> String {
     }
 }
 
-pub fn footer(rows: usize, limit: u32, truncated: bool) -> String {
-    let noun = if rows == 1 { "row" } else { "rows" };
-    if truncated {
-        format!("({rows} {noun}, output stopped at --limit {limit}; more rows exist)")
+pub fn footer(shown: usize, limit: u32, outcome: Outcome) -> String {
+    let noun = if shown == 1 { "row" } else { "rows" };
+    let mut notes = Vec::new();
+    if outcome.over_limit {
+        notes.push(format!(
+            "output stopped at --limit {limit}; more rows exist"
+        ));
+    }
+    if outcome.partial {
+        notes.push(match outcome.reported_rows {
+            Some(n) => format!(
+                "PARTIAL: the server reported {n} rows, but only the first result partition was read"
+            ),
+            None => "PARTIAL: the server reported more result partitions, only the first was read"
+                .to_string(),
+        });
+    }
+    if notes.is_empty() {
+        format!("({shown} {noun})")
     } else {
-        format!("({rows} {noun})")
+        format!("({shown} {noun}, {})", notes.join("; "))
     }
 }

@@ -352,7 +352,7 @@ fn query_context_flags_are_validated_and_applied() {
     assert_eq!(code, 0);
     let body = fake.last_body();
     assert_eq!(body["database"], "OTHER_DB");
-    assert_eq!(body["schema"], "\"Mixed Case\"");
+    assert_eq!(body["schema"], "Mixed Case");
     assert_eq!(body["timeout"], 60);
     for bad in ["x; drop", "a b", "\"a\"b\"", "1abc"] {
         let fake = Fake::default();

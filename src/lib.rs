@@ -94,6 +94,7 @@ pub fn run(
     args: &[String],
     env: &Env,
     rt: &Runtime,
+    stdin: &mut dyn Read,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -126,7 +127,17 @@ pub fn run(
             let Some(config) = need_config(&report, config, err) else {
                 return 2;
             };
-            let sql = if sql == "-" { read_stdin() } else { sql };
+            let sql = if sql == "-" {
+                match read_sql(stdin) {
+                    Ok(s) => s,
+                    Err(msg) => {
+                        let _ = writeln!(err, "error: {msg}");
+                        return 2;
+                    }
+                }
+            } else {
+                sql
+            };
             match guard::read_only(&sql) {
                 Ok(statement) => execute(&config, statement, &common, rt, out, err),
                 Err(e) => {
@@ -150,10 +161,21 @@ pub fn run(
     }
 }
 
-fn read_stdin() -> String {
-    let mut s = String::new();
-    let _ = std::io::stdin().take(1 << 20).read_to_string(&mut s);
-    s
+const MAX_SQL_BYTES: u64 = 1 << 20;
+
+/// Reads the whole statement or fails; a truncated prefix must never be executed.
+pub fn read_sql(reader: &mut dyn Read) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_SQL_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "could not read the statement from stdin".to_string())?;
+    if bytes.len() as u64 > MAX_SQL_BYTES {
+        return Err(format!(
+            "the statement on stdin is larger than {MAX_SQL_BYTES} bytes; nothing was run"
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| "the statement on stdin is not valid UTF-8".to_string())
 }
 
 fn need_config(
@@ -260,7 +282,7 @@ fn live_check(client: &Client, config: &Config, check_database: bool) -> (Vec<St
         sql,
         bindings: checks.iter().map(|(_, _, v)| (*v).clone()).collect(),
         database: if check_database {
-            config.database.clone()
+            config.database.as_ref().map(|d| d.to_uppercase())
         } else {
             None
         },
@@ -363,8 +385,10 @@ fn execute(
     let context =
         |value: &Option<String>, fallback: Option<&String>| -> Result<Option<String>, String> {
             match value {
-                Some(v) => guard::identifier(v).map(Some),
-                None => Ok(fallback.filter(|d| env::is_plain_identifier(d)).cloned()),
+                Some(v) => guard::context_name(v).map(Some),
+                None => Ok(fallback
+                    .filter(|d| env::is_plain_identifier(d))
+                    .map(|d| d.to_uppercase())),
             }
         };
     let (database, schema) = match (
@@ -398,21 +422,18 @@ fn execute(
     };
     match client.execute(&statement) {
         Ok(mut rows) => {
-            let truncated = rows.rows.len() > common.limit as usize;
+            let outcome = render::Outcome {
+                over_limit: rows.rows.len() > common.limit as usize,
+                partial: rows.is_partial(),
+                reported_rows: rows.reported_rows,
+            };
             rows.rows.truncate(common.limit as usize);
-            let _ = write!(out, "{}", render::render(&rows, common.format, truncated));
+            let _ = write!(out, "{}", render::render(&rows, common.format, outcome));
+            let footer = render::footer(rows.rows.len(), common.limit, outcome);
             if common.format == Format::Table {
-                let _ = writeln!(
-                    out,
-                    "{}",
-                    render::footer(rows.rows.len(), common.limit, truncated)
-                );
-            } else if truncated {
-                let _ = writeln!(
-                    err,
-                    "{}",
-                    render::footer(rows.rows.len(), common.limit, true)
-                );
+                let _ = writeln!(out, "{footer}");
+            } else if outcome.truncated() {
+                let _ = writeln!(err, "{footer}");
             }
             0
         }

@@ -3,17 +3,11 @@ on:
   push:
     tags: ["v*"]
 permissions:
-  contents: write
+  contents: read
 jobs:
-  create:
-    runs-on: ubuntu-latest
-    steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
   build:
-    needs: create
     strategy:
+      fail-fast: true
       matrix:
         include:
           - { os: ubuntu-latest, platform: linux-x86_64, target: x86_64-unknown-linux-musl, musl: true }
@@ -32,7 +26,36 @@ jobs:
           name="flux-snowflake-tool-${GITHUB_REF_NAME}-${{ matrix.platform }}"
           tar -C target/${{ matrix.target }}/release -czf "$name.tar.gz" flux-snowflake-tool
           if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"; else shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"; fi
-      - name: Upload to release
+          shasum -a 256 -c "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}
+          path: flux-snowflake-tool-*
+          if-no-files-found: error
+  # The only job that writes to the repository. It runs only when every build job passed,
+  # and it creates the release with all assets in one call, so a failed build never leaves a public release.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+      - name: Verify every expected asset
+        working-directory: dist
+        run: |
+          for p in linux-x86_64 linux-aarch64 macos-aarch64; do
+            f="flux-snowflake-tool-${GITHUB_REF_NAME}-$p.tar.gz"
+            test -s "$f" && test -s "$f.sha256" || { echo "missing asset for $p"; exit 1; }
+          done
+          test "$(ls | wc -l)" -eq 6
+          sha256sum -c *.sha256
+      - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" flux-snowflake-tool-*.tar.gz flux-snowflake-tool-*.sha256 --clobber
+        working-directory: dist
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag ./*

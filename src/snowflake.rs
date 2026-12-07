@@ -25,6 +25,20 @@ pub struct Statement {
 pub struct Rows {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
+    /// `numRows` from the response metadata, when present.
+    pub reported_rows: Option<u64>,
+    /// Number of result partitions the server reported; only the first is read.
+    pub partitions: usize,
+}
+
+impl Rows {
+    /// True when the server says more rows exist than were returned in this response.
+    pub fn is_partial(&self) -> bool {
+        self.partitions > 1
+            || self
+                .reported_rows
+                .is_some_and(|n| n > self.rows.len() as u64)
+    }
 }
 
 pub enum Failure {
@@ -168,17 +182,38 @@ fn parse(status: u16, body: &str) -> Result<Rows, Failure> {
         );
     }
     let width = rows.first().map_or(0, Vec::len);
-    let columns = value
+    if !rows.is_empty() && (width == 0 || rows.iter().any(|r| r.len() != width)) {
+        return Err(Failure::Shape);
+    }
+    let named: Option<Vec<String>> = value
         .pointer("/resultSetMetaData/rowType")
         .and_then(Value::as_array)
         .map(|cols| {
             cols.iter()
                 .map(|c| clean_message(c.get("name").and_then(Value::as_str).unwrap_or("?")))
-                .collect::<Vec<_>>()
-        })
-        .filter(|c| rows.is_empty() || c.len() == width)
-        .unwrap_or_else(|| (1..=width).map(|i| format!("col{i}")).collect());
-    Ok(Rows { columns, rows })
+                .collect()
+        });
+    let columns = match named {
+        Some(c) if rows.is_empty() || c.len() == width => c,
+        Some(_) => return Err(Failure::Shape),
+        None => (1..=width).map(|i| format!("col{i}")).collect(),
+    };
+    let reported_rows = value
+        .pointer("/resultSetMetaData/numRows")
+        .and_then(Value::as_u64);
+    if reported_rows.is_some_and(|n| n < rows.len() as u64) {
+        return Err(Failure::Shape);
+    }
+    let partitions = value
+        .pointer("/resultSetMetaData/partitionInfo")
+        .and_then(Value::as_array)
+        .map_or(1, Vec::len);
+    Ok(Rows {
+        columns,
+        rows,
+        reported_rows,
+        partitions,
+    })
 }
 
 impl Failure {

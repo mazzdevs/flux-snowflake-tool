@@ -18,6 +18,7 @@ fn main() {
         &args,
         &Env::from_process(),
         &rt,
+        &mut std::io::stdin(),
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     );

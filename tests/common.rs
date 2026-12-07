@@ -135,6 +135,15 @@ impl Transport for Fake {
 }
 
 pub fn go(args: &[&str], env: &Env, fake: &Fake) -> (i32, String, String) {
+    go_stdin(args, env, fake, &mut std::io::empty())
+}
+
+pub fn go_stdin(
+    args: &[&str],
+    env: &Env,
+    fake: &Fake,
+    stdin: &mut dyn std::io::Read,
+) -> (i32, String, String) {
     let rt = Runtime {
         transport: fake,
         now: 1_700_000_000,
@@ -143,7 +152,7 @@ pub fn go(args: &[&str], env: &Env, fake: &Fake) -> (i32, String, String) {
     let mut argv = vec!["flux-snowflake-tool".to_string()];
     argv.extend(args.iter().map(|a| a.to_string()));
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = run(&argv, env, &rt, &mut out, &mut err);
+    let code = run(&argv, env, &rt, stdin, &mut out, &mut err);
     (
         code,
         String::from_utf8(out).unwrap(),

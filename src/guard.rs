@@ -16,6 +16,7 @@ pub enum GuardError {
     Unterminated,
     NotAllowed(String),
     Forbidden(String),
+    Mutating(String),
 }
 
 impl GuardError {
@@ -30,6 +31,9 @@ impl GuardError {
             GuardError::Forbidden(w) => {
                 format!("the keyword `{w}` is not allowed in a read-only query")
             }
+            GuardError::Mutating(w) => {
+                format!("`{w}` can change state: SYSTEM$ calls and sequence NEXTVAL are refused")
+            }
         }
     }
 }
@@ -39,6 +43,7 @@ pub fn read_only(sql: &str) -> Result<String, GuardError> {
     let chars: Vec<char> = sql.chars().collect();
     let mut i = 0;
     let mut words: Vec<String> = Vec::new();
+    let mut quoted: Vec<String> = Vec::new();
     let mut semicolon_at: Option<usize> = None;
     let mut content_after_semicolon = false;
     while i < chars.len() {
@@ -71,7 +76,17 @@ pub fn read_only(sql: &str) -> Result<String, GuardError> {
                 }
                 match c {
                     '\'' => i = skip_quoted(&chars, i, '\'', true)?,
-                    '"' => i = skip_quoted(&chars, i, '"', false)?,
+                    '"' => {
+                        let end = skip_quoted(&chars, i, '"', false)?;
+                        quoted.push(
+                            chars[i + 1..end - 1]
+                                .iter()
+                                .collect::<String>()
+                                .replace("\"\"", "\"")
+                                .to_lowercase(),
+                        );
+                        i = end;
+                    }
                     '$' if next == Some('$') => {
                         let mut j = i + 2;
                         loop {
@@ -109,8 +124,16 @@ pub fn read_only(sql: &str) -> Result<String, GuardError> {
     if let Some(w) = words.iter().find(|w| FORBIDDEN.contains(&w.as_str())) {
         return Err(GuardError::Forbidden(w.clone()));
     }
+    // Quoted names may be columns named like keywords, but never system calls or sequences.
+    if let Some(w) = words.iter().chain(&quoted).find(|w| is_state_changing(w)) {
+        return Err(GuardError::Mutating(w.clone()));
+    }
     let end = semicolon_at.unwrap_or(chars.len());
     Ok(chars[..end].iter().collect::<String>().trim().to_string())
+}
+
+fn is_state_changing(word: &str) -> bool {
+    word.starts_with("system$") || word == "nextval" || word == "getnextval"
 }
 
 fn skip_line(chars: &[char], mut i: usize) -> usize {
@@ -186,4 +209,17 @@ pub fn path(s: &str) -> Result<String, String> {
         identifier(p)?;
     }
     Ok(parts.join("."))
+}
+
+/// Value for the SQL API database/schema context fields. They are case-sensitive names
+/// without SQL quotes: a plain identifier is folded to upper case like Snowflake does,
+/// and a double-quoted one keeps its case.
+pub fn context_name(s: &str) -> Result<String, String> {
+    identifier(s)?;
+    Ok(
+        match s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+            Some(inner) => inner.to_string(),
+            None => s.to_uppercase(),
+        },
+    )
 }

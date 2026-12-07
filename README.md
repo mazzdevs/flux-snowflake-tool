@@ -38,10 +38,11 @@ Exit codes: `0` ok, `2` configuration, usage or refused statement, `3` Snowflake
 ## Safety properties
 
 - Credentials stay in memory; nothing is written to disk. TLS verification is on and redirects are refused.
-- `query` accepts one `SELECT`, `WITH`, `SHOW`, `DESCRIBE` or `EXPLAIN` statement. A client-side scan refuses writes, DDL, `CALL` and multiple statements, and the request also sets `MULTI_STATEMENT_COUNT=1`. **This is a guard, not a security boundary: use a role that only has read privileges.**
-- Row output is capped (`--limit`, default 100, max 10000) using Snowflake's `ROWS_PER_RESULTSET`, and statements are cancelled by the server after `--timeout` seconds (default 30, max 300). Only the first result partition is read.
+- `query` accepts one `SELECT`, `WITH`, `SHOW`, `DESCRIBE` or `EXPLAIN` statement. A client-side scan refuses writes, DDL, `CALL`, multiple statements, `SYSTEM$` functions (for example `SYSTEM$CANCEL_QUERY`) and sequence `NEXTVAL`/`GETNEXTVAL`, however they are cased, quoted or commented, and the request also sets `MULTI_STATEMENT_COUNT=1`. **This is a guard, not a security boundary.** It cannot see side effects of user-defined or external functions, so use a role that only has read privileges.
+- A statement on stdin must be valid UTF-8 and at most 1 MiB; anything else is refused before any request is made.
+- Row output is capped (`--limit`, default 100, max 10000) using Snowflake's `ROWS_PER_RESULTSET`, and statements are cancelled by the server after `--timeout` seconds (default 30, max 300). Only the first result partition is read: if the server reports more rows or partitions than were returned, every format says the result is PARTIAL (`"partial": true` and `"truncated": true` in JSON, a note on stderr for CSV) instead of presenting it as complete.
 - Requests carry `QUERY_TAG=flux-snowflake-tool` so they are easy to find in query history.
-- Names passed to `list` and `--database/--schema` must be plain or double-quoted identifiers and are never spliced into SQL as free text. `check --check-database` only confirms that the session context was accepted; it is not a grant audit.
+- Names passed to `list` and `--database/--schema` must be plain or double-quoted identifiers and are never spliced into SQL as free text. In the request context a plain name is upper-cased and a double-quoted name keeps its case, without the quotes. `check --check-database` only confirms that the session context was accepted; it is not a grant audit.
 - Query results are printed because you asked for them. Control characters are escaped in table output.
 - `check` errors never echo the server message; `query` and `list` show a sanitized, truncated server message so SQL errors are usable.
 
