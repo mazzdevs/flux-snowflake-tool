@@ -44,7 +44,15 @@ impl GuardError {
     }
 }
 
+struct Token {
+    text: String,
+    quoted: bool,
+    /// Parenthesis nesting depth; 0 is the outer statement.
+    depth: usize,
+}
+
 struct Scan {
+    tokens: Vec<Token>,
     words: Vec<String>,
     quoted: Vec<String>,
     statement: String,
@@ -57,6 +65,8 @@ fn scan(sql: &str) -> Result<Scan, GuardError> {
     let mut i = 0;
     let mut words: Vec<String> = Vec::new();
     let mut quoted: Vec<String> = Vec::new();
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut depth = 0usize;
     let mut semicolon_at: Option<usize> = None;
     let mut content_after_semicolon = false;
     while i < chars.len() {
@@ -91,13 +101,17 @@ fn scan(sql: &str) -> Result<Scan, GuardError> {
                     '\'' => i = skip_quoted(&chars, i, '\'', true)?,
                     '"' => {
                         let end = skip_quoted(&chars, i, '"', false)?;
-                        quoted.push(
-                            chars[i + 1..end - 1]
-                                .iter()
-                                .collect::<String>()
-                                .replace("\"\"", "\"")
-                                .to_lowercase(),
-                        );
+                        let name = chars[i + 1..end - 1]
+                            .iter()
+                            .collect::<String>()
+                            .replace("\"\"", "\"")
+                            .to_lowercase();
+                        tokens.push(Token {
+                            text: name.clone(),
+                            quoted: true,
+                            depth,
+                        });
+                        quoted.push(name);
                         i = end;
                     }
                     '$' if next == Some('$') => {
@@ -120,7 +134,21 @@ fn scan(sql: &str) -> Result<Scan, GuardError> {
                         {
                             i += 1;
                         }
-                        words.push(chars[start..i].iter().collect::<String>().to_lowercase());
+                        let word = chars[start..i].iter().collect::<String>().to_lowercase();
+                        tokens.push(Token {
+                            text: word.clone(),
+                            quoted: false,
+                            depth,
+                        });
+                        words.push(word);
+                    }
+                    '(' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    ')' => {
+                        depth = depth.saturating_sub(1);
+                        i += 1;
                     }
                     _ => i += 1,
                 }
@@ -135,6 +163,7 @@ fn scan(sql: &str) -> Result<Scan, GuardError> {
     }
     let end = semicolon_at.unwrap_or(chars.len());
     Ok(Scan {
+        tokens,
         words,
         quoted,
         statement: chars[..end].iter().collect::<String>().trim().to_string(),
@@ -147,6 +176,7 @@ pub fn read_only(sql: &str) -> Result<String, GuardError> {
         words,
         quoted,
         statement,
+        ..
     } = scan(sql)?;
     let first = &words[0];
     if !FIRST_WORDS.contains(&first.as_str()) {
@@ -193,15 +223,17 @@ pub struct WriteStatement {
 }
 
 /// Accepts one data-change or table/view/schema/sequence statement for `exec`. Statements that
-/// can lose data are returned flagged so the caller can require an explicit opt-in.
+/// can lose data are returned flagged so the caller can require an explicit opt-in. The scan is a
+/// heuristic: it cannot judge how selective a `WHERE` is (`WHERE 1=1` passes).
 pub fn write_statement(sql: &str) -> Result<WriteStatement, GuardError> {
     let Scan {
+        tokens,
         words,
         quoted,
         statement,
     } = scan(sql)?;
     let verb = words[0].clone();
-    if !WRITE_FIRST_WORDS.contains(&verb.as_str()) {
+    if tokens[0].quoted || !WRITE_FIRST_WORDS.contains(&verb.as_str()) {
         return Err(GuardError::NotAllowed(verb));
     }
     if let Some(w) = words.iter().find(|w| WRITE_REFUSED.contains(&w.as_str())) {
@@ -215,30 +247,44 @@ pub fn write_statement(sql: &str) -> Result<WriteStatement, GuardError> {
         return Err(GuardError::Mutating(w.clone()));
     }
     let has = |w: &str| words.iter().any(|x| x == w);
+    // A WHERE inside a subquery does not limit which rows are changed.
+    let outer_where = tokens
+        .iter()
+        .any(|t| !t.quoted && t.depth == 0 && t.text == "where");
     let mut kind = verb.to_uppercase();
     let mut destructive = None;
     match verb.as_str() {
         "create" | "alter" | "drop" | "truncate" => {
+            // The object type is the first token after the verb that is not a CREATE modifier;
+            // a name must follow it, and a quoted name counts.
+            let at = if verb == "truncate" {
+                0
+            } else {
+                tokens[1..]
+                    .iter()
+                    .position(|t| t.quoted || !CREATE_MODIFIERS.contains(&t.text.as_str()))
+                    .map_or(tokens.len(), |p| p + 1)
+            };
             let object = if verb == "truncate" {
                 "table".to_string()
             } else {
-                words[1..]
-                    .iter()
-                    .find(|w| !CREATE_MODIFIERS.contains(&w.as_str()))
-                    .cloned()
-                    .unwrap_or_default()
+                match tokens.get(at) {
+                    Some(t) if !t.quoted => t.text.clone(),
+                    Some(_) => "a quoted name".to_string(),
+                    None => String::new(),
+                }
             };
             if !WRITE_OBJECTS.contains(&object.as_str()) {
                 return Err(GuardError::ObjectNotAllowed(object));
             }
-            let named = if verb == "truncate" {
-                words.len() > 1
-            } else {
-                words[1..]
-                    .iter()
-                    .position(|w| *w == object)
-                    .is_some_and(|at| at + 2 < words.len())
-            };
+            // A target name is a top-level token after the object type; names inside parentheses
+            // are column definitions, and quoted names count.
+            let skip = if verb == "truncate" { 1 } else { at + 1 };
+            let named = tokens[skip.min(tokens.len())..].iter().any(|t| {
+                t.depth == 0
+                    && (t.quoted
+                        || !(CREATE_MODIFIERS.contains(&t.text.as_str()) || t.text == "table"))
+            });
             if !named {
                 return Err(GuardError::Incomplete);
             }
@@ -256,8 +302,8 @@ pub fn write_statement(sql: &str) -> Result<WriteStatement, GuardError> {
         "insert" if has("overwrite") => {
             destructive = Some("INSERT OVERWRITE replaces the table's rows");
         }
-        "update" | "delete" if !has("where") => {
-            destructive = Some("no WHERE clause: every row is changed");
+        "update" | "delete" if !outer_where => {
+            destructive = Some("no WHERE clause on the statement itself: every row is changed");
         }
         "merge" if has("delete") => {
             destructive = Some("MERGE can delete rows");

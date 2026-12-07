@@ -1,6 +1,7 @@
 mod common;
 use common::*;
 use flux_snowflake_tool::http::NetError;
+use std::time::{Duration, Instant};
 
 const INSERTED: &str = r#"{"resultSetMetaData":{"numRows":1,"rowType":[{"name":"number of rows inserted"}]},"data":[["2"]]}"#;
 
@@ -22,7 +23,7 @@ fn dry_run_is_the_default_and_sends_nothing_even_without_credentials() {
     assert_eq!(code, 0);
     assert_eq!(fake.count(), 0);
     assert!(
-        out.contains("dry run, nothing sent: INSERT on database SBX"),
+        out.contains("dry run, nothing sent: INSERT; session database SBX"),
         "{out}"
     );
     assert!(out.contains("add --execute"), "{out}");
@@ -84,7 +85,7 @@ fn allowed_statements_run_once_with_the_exec_tag_in_the_named_database() {
             exec(&[sql, "--database", "SBX"], &f).1
         };
         assert!(
-            dry.contains(&format!("dry run, nothing sent: {kind} on")),
+            dry.contains(&format!("dry run, nothing sent: {kind}; session database")),
             "{sql}: {dry}"
         );
         assert!(out.contains("number of rows inserted"), "{out}");
@@ -187,6 +188,7 @@ fn writes_are_never_retried_and_an_unknown_outcome_is_stated() {
         vec![Err(NetError::Timeout), Fake::ok(INSERTED)],
         vec![Fake::status(202, "{}"), Fake::ok(INSERTED)],
         vec![Fake::ok("not json"), Fake::ok(INSERTED)],
+        vec![Fake::status(408, "{}"), Fake::ok(INSERTED)],
     ];
     for replies in unknown {
         let fake = Fake::with(replies);
@@ -198,11 +200,134 @@ fn writes_are_never_retried_and_an_unknown_outcome_is_stated() {
         assert_eq!(fake.count(), 1, "a write must not be retried");
         assert!(err.contains("outcome unknown"), "{err}");
         assert_no_secrets(&err);
+        assert!(!err.contains("retry was already made"), "{err}");
     }
 }
 
 #[test]
-fn a_rejected_statement_is_not_reported_as_unknown_and_not_retried() {
+fn a_failed_write_does_not_wait_for_a_retry_that_will_not_happen() {
+    let fake = Fake::with(vec![Fake::status(503, "{}"), Fake::ok(INSERTED)]);
+    let started = Instant::now();
+    let (code, _, _) = go_delay(
+        &[
+            "exec",
+            "insert into t values (1)",
+            "--database",
+            "SBX",
+            "--execute",
+        ],
+        &env_with(&[]),
+        &fake,
+        &mut std::io::empty(),
+        Duration::from_secs(5),
+    );
+    assert_eq!(code, 3);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "slept before giving up"
+    );
+}
+
+#[test]
+fn only_a_where_on_the_statement_itself_limits_rows() {
+    let need_flag = [
+        "update t set a = (select max(a) from s where id = 1)",
+        "delete from t using (select id from s where x = 1) q",
+        "update t set \"where\" = 1",
+        "update t set a = 1 -- where id = 2",
+        "update t set a = 'where'",
+    ];
+    for sql in need_flag {
+        let fake = Fake::default();
+        let (code, _, err) = exec(&[sql, "--database", "SBX", "--execute"], &fake);
+        assert_eq!(code, 2, "{sql}: {err}");
+        assert_eq!(fake.count(), 0, "{sql}");
+        assert!(err.contains("--allow-destructive"), "{sql}: {err}");
+    }
+    let fine = [
+        "update t set a = (select max(a) from s where id = 1) where t.id = 2",
+        "delete from t using s where t.id = s.id",
+        "update t set a = 1 where id in (select id from s)",
+        "delete from t where id = 1",
+    ];
+    for sql in fine {
+        let fake = Fake::with(vec![Fake::ok(INSERTED)]);
+        let (code, _, err) = exec(&[sql, "--database", "SBX", "--execute"], &fake);
+        assert_eq!(code, 0, "{sql}: {err}");
+        assert_eq!(fake.count(), 1);
+    }
+}
+
+#[test]
+fn quoted_targets_are_recognised_and_missing_targets_are_not_invented() {
+    let ok = [
+        ("create schema \"Mock Space\"", false),
+        ("create sequence \"MockSeq\"", false),
+        ("create table \"Mock T\" (id number)", false),
+        ("create table if not exists \"T\" (id number)", false),
+        ("alter table \"T\" add column c text", false),
+        ("drop table \"MockTable\"", true),
+        ("drop view if exists \"V\"", true),
+        ("truncate table \"T\"", true),
+        ("create or replace table \"X\" (id number)", true),
+    ];
+    for (sql, destructive) in ok {
+        let fake = Fake::with(vec![Fake::ok(INSERTED)]);
+        let mut args = vec![sql, "--database", "SBX", "--execute"];
+        if destructive {
+            args.push("--allow-destructive");
+        }
+        let (code, _, err) = exec(&args, &fake);
+        assert_eq!(code, 0, "{sql}: {err}");
+        assert_eq!(fake.count(), 1, "{sql}");
+    }
+    let refused = [
+        "create table",
+        "create schema",
+        "create sequence",
+        "create table (id number)",
+        "create table if not exists",
+        "drop table",
+        "drop table if exists",
+        "truncate",
+        "truncate table",
+        "create \"x\" y",
+        "\"insert\" into t values (1)",
+    ];
+    for sql in refused {
+        let fake = Fake::default();
+        let (code, _, err) = exec(
+            &[sql, "--database", "SBX", "--execute", "--allow-destructive"],
+            &fake,
+        );
+        assert_eq!(code, 2, "{sql}: {err}");
+        assert_eq!(fake.count(), 0, "{sql}");
+    }
+}
+
+#[test]
+fn dry_run_says_the_database_is_context_not_a_fence() {
+    let fake = Fake::default();
+    let (code, out, _) = exec(
+        &[
+            "insert into other_db.public.t values (1)",
+            "--database",
+            "SBX",
+        ],
+        &fake,
+    );
+    assert_eq!(code, 0);
+    assert_eq!(fake.count(), 0);
+    assert!(out.contains("session database SBX"), "{out}");
+    assert!(
+        out.contains("names in the SQL can reach any database"),
+        "{out}"
+    );
+    assert!(out.contains("other_db.public.t"), "{out}");
+}
+
+#[test]
+fn rejected_writes_are_not_retried_and_never_claim_a_retry() {
     for status in [400, 401, 403, 429] {
         let fake = Fake::with(vec![
             Fake::status(
@@ -217,7 +342,7 @@ fn a_rejected_statement_is_not_reported_as_unknown_and_not_retried() {
         );
         assert_eq!(code, 3, "{status}");
         assert_eq!(fake.count(), 1, "{status}");
-        assert!(!err.contains("outcome unknown"), "{status}: {err}");
+        assert!(!err.contains("retry was already made"), "{status}: {err}");
     }
 }
 

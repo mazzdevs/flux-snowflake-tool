@@ -144,10 +144,20 @@ pub fn go_stdin(
     fake: &Fake,
     stdin: &mut dyn std::io::Read,
 ) -> (i32, String, String) {
+    go_delay(args, env, fake, stdin, Duration::ZERO)
+}
+
+pub fn go_delay(
+    args: &[&str],
+    env: &Env,
+    fake: &Fake,
+    stdin: &mut dyn std::io::Read,
+    retry_delay: Duration,
+) -> (i32, String, String) {
     let rt = Runtime {
         transport: fake,
         now: 1_700_000_000,
-        retry_delay: Duration::ZERO,
+        retry_delay,
     };
     let mut argv = vec!["flux-snowflake-tool".to_string()];
     argv.extend(args.iter().map(|a| a.to_string()));

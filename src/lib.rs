@@ -205,7 +205,7 @@ pub fn run(
             if !send {
                 let _ = writeln!(
                     out,
-                    "dry run, nothing sent: {} on database {}{}{}\n{}\nadd --execute to run it",
+                    "dry run, nothing sent: {}; session database {}{}{}\nThe session database is only the default context: names in the SQL can reach any database the role may write to.\n{}\nadd --execute to run it",
                     statement.kind,
                     database,
                     common
