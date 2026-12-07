@@ -1,0 +1,5 @@
+target/
+*.pem
+*.p8
+*.key
+.env

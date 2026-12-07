@@ -1,153 +1,117 @@
 # flux-snowflake-tool
 
-Headless Snowflake key-pair CLI driven by Flux/VAPE `SNOWFLAKE_*` env vars.
+Headless Snowflake key-pair CLI for Flux/VAPE, driven by the `SNOWFLAKE_*` environment variables the instance already injects. One static Rust binary: it signs a key-pair JWT in memory and calls the Snowflake SQL REST API v2. No Snowflake client, driver, Python, browser login or config file.
 
-One binary-less `python3` script, two commands: `snow test` proves the
-credential works; `snow sql` runs real read-only queries. No SSO browser, no
-OAuth consent screen, no Snowflake client install, no config file — the
-instance's injected environment *is* the configuration.
+**Docs page:** https://andrew-mazzola.pages.dutchie.tools/flux-snowflake-tool/
+
+It replaces the earlier Python `bin/snow` script in this repo and the Python checker in the `flux-snowflake-env` skill. Status: v0.1, in review, no release yet.
 
 ## Why this exists
 
-Flux/VAPE instances have three distinct Snowflake paths, and this tool is
-deliberately the third:
+Flux/VAPE instances have three Snowflake paths; this tool is the third.
 
 | Path | Auth | Fits |
 |---|---|---|
-| `snow` CLI with `externalbrowser` (the dutchie data plugin's snowflake skill) | Human SSO | A person at a laptop |
+| `snow` CLI with `externalbrowser` | Human SSO | A person at a laptop |
 | Guardian OAuth `snowflake` MCP tool | Flux consent flow | Interactive queries through an agent gateway |
 | **flux-snowflake-tool** (this repo) | Key-pair JWT from env vars | Headless agents, scripts, CI-style checks |
 
-Auth and key handling follow [mazz-flux-skills flux-snowflake-env][skill]
-verbatim: unencrypted PKCS8 RSA keys only (`SNOWFLAKE_PRIVATE_KEY_B64_DER`
-wins over `SNOWFLAKE_PRIVATE_KEY_PEM`), RS256 key-pair JWT against the Snowflake
-SQL REST API v2, the account identifier validated before any request. Error
-messages are value-free; env values and key material are never printed.
-
-[skill]: https://github.com/mazzdevs/mazz-flux-skills
-
 ## Install
 
-```bash
-git clone https://github.com/mazzdevs/flux-snowflake-tool.git
-ln -sf "$(pwd)/flux-snowflake-tool/bin/snow" ~/.local/bin/snow
+Download the archive for your platform from the [releases page](https://github.com/mazzdevs/flux-snowflake-tool/releases) once a release exists, verify it against the `.sha256` file next to it, and put `flux-snowflake-tool` on your `PATH`. Linux builds are static (musl).
+
+```sh
+sha256sum -c flux-snowflake-tool-<version>-<platform>.tar.gz.sha256
+tar -xzf flux-snowflake-tool-<version>-<platform>.tar.gz
 ```
 
-Requires `python3` with `cryptography` and `requests` — both are preinstalled
-on Flux/VAPE instances. Nothing else; there is no build step and no config
-file to maintain.
+Until then, build from source with a Rust toolchain: `cargo build --release` (binary in `target/release/`).
 
 ## Quickstart
 
-```bash
-snow test
-# test: PASS account reachable, key-pair auth accepted
-# server version: 10.43.102
-# role matches env: true
-# warehouse matches env: true
-# user matches env: true
-
-snow sql "SELECT CURRENT_ROLE(), CURRENT_WAREHOUSE()"
-# CURRENT_ROLE()	CURRENT_WAREHOUSE()
-# APP-SNOWFLAKE-PROD-ENGINEERING	PUBLIC_XS_STD
-
-snow sql "SELECT COUNT(*) FROM mydb.myschema.mytable" \
-    --db DUTCHIE --schema MODELS --json --coerce
-# {"COUNT(*)": 501344719}
+```sh
+flux-snowflake-tool check                  # offline: validate every variable, no network
+flux-snowflake-tool check --check-database # + live SELECT 1 and the database context
+flux-snowflake-tool query "select current_role(), current_warehouse()"
+flux-snowflake-tool list tables --database MYDB --schema MYSCHEMA
 ```
 
-Run `snow test` first on a new instance: it proves the account resolves, the
-key is registered to the user, and the declared role/warehouse can start a
-session. It proves nothing about object grants — privilege errors on real
-queries are grants questions, not connection failures.
+Run `check` first on a new instance. It proves the account resolves, the key is registered to the user, and the declared role and warehouse can start a session. It proves nothing about object grants; a privilege error on a real query is a grants question, not a connection failure.
 
 ## Commands
 
-### `snow test`
+```sh
+flux-snowflake-tool check [--live] [--check-database]
+flux-snowflake-tool query <sql|-> [--limit 100] [--timeout 30] [--format table|json|csv] [--database D] [--schema S]
+flux-snowflake-tool list databases
+flux-snowflake-tool list schemas [--database D]
+flux-snowflake-tool list tables  [--database D] [--schema S]
+flux-snowflake-tool list columns <database.schema.table>
+```
 
-Live auth smoke: signs a key-pair JWT and sends one constant statement
-(`SELECT 1` plus `CURRENT_VERSION()` and role/warehouse/user comparisons
-against the env). PASS is printed only when the response is exactly the
-expected row with `true` for every configured comparison; unset variables are
-not compared, and no response values are echoed.
+| Command | What it does |
+|---|---|
+| `check` | Validates the variables offline and reports every problem at once, each with a fix. `--live` adds one `SELECT 1` round trip and compares role, warehouse and user. `--check-database` implies `--live` and confirms `SNOWFLAKE_DEV_DATABASE` is accepted as session context. |
+| `query` | Runs one read-only statement. `-` reads the statement from stdin. `--limit` 1..10000, `--timeout` 1..300 seconds. |
+| `list` | Fixed `SHOW`/`DESCRIBE` statements for databases, schemas, tables and columns. |
 
-### `snow sql "STATEMENT"`
-
-Runs one statement and prints TSV (or JSON with `--json`). Read-only:
-
-| Option | Meaning | Default |
-|---|---|---|
-| `--db` | Database (`SNOWFLAKE_DEV_DATABASE` if unset) | env fallback |
-| `--schema` | Schema | none |
-| `--role` | Session role (`SNOWFLAKE_ROLE` if unset) | env fallback |
-| `--warehouse`, `--wh` | Warehouse (`SNOWFLAKE_WAREHOUSE` if unset) | env fallback |
-| `--timeout` | Statement timeout, seconds | 120 |
-| `--max-rows` | Row cap; truncation note on stderr | 10000 |
-| `--json` | One JSON object per row | off (TSV) |
-| `--coerce` | With `--json`: FIXED/REAL → numbers, BOOLEAN → true/false | off |
-| `--no-header` | Omit the TSV header row | header on |
+Exit codes: `0` ok, `2` configuration, usage or refused statement, `3` Snowflake or network failure.
 
 ## Environment variables
 
-Names only — never print values.
+Names only; values are never printed.
 
-| Variable | Kind | Notes |
+| Variable | Needed | Notes |
 |---|---|---|
-| `SNOWFLAKE_ACCOUNT` | required | Account identifier, e.g. `<org>-<account>` or locator. Must be the account that holds the data you need; dev and prod accounts are separate. |
-| `SNOWFLAKE_USER` | required | Snowflake login name (often an email). |
-| `SNOWFLAKE_PRIVATE_KEY_B64_DER` | key (option A) | Single-line base64 of raw **unencrypted PKCS8 DER** bytes. Preferred: survives secret UIs that strip newlines. |
-| `SNOWFLAKE_PRIVATE_KEY_PEM` | key (option B) | **Unencrypted PKCS8 PEM** (header `PRIVATE KEY`). Collapsed or `\n`-escaped newlines are repaired. |
-| `SNOWFLAKE_ROLE` | optional | Key-pair credentials may be allowed fewer roles than an interactive SSO login. |
-| `SNOWFLAKE_WAREHOUSE` | optional | Warehouse for the session. |
-| `SNOWFLAKE_DEV_DATABASE` | optional | Default for `--db` only. |
+| `SNOWFLAKE_ACCOUNT` | yes | Account identifier such as `orgname-account`; not a URL. Must be the account that holds the data you need. |
+| `SNOWFLAKE_USER` | yes | Login name. |
+| `SNOWFLAKE_PRIVATE_KEY_B64_DER` | one key | Base64 of the unencrypted PKCS8 DER key, on one line. Wins when both are set. |
+| `SNOWFLAKE_PRIVATE_KEY_PEM` | one key | Unencrypted PKCS8 PEM. Lost or `\n`-escaped line breaks are repaired with a warning. |
+| `SNOWFLAKE_ROLE`, `SNOWFLAKE_WAREHOUSE` | no | Sent with every request. |
+| `SNOWFLAKE_DEV_DATABASE` | no | Default database context for `query` and `list`; required by `--check-database`. Used as the exact, case-sensitive stored name (never upper-cased); `list` quotes it in SQL. |
 
-If both key variables are set, the DER variable is used first. They can hold
-different keys; only a key registered on the Snowflake user authenticates.
+`check` catches missing, empty, quoted and multi-line values, a URL in the account, PKCS1 or encrypted or EC or public keys, base64 of PEM text, two key variables that hold different keypairs, near-miss variable names such as `snowflake_user`, and `SNOWFLAKE_*` variables this tool does not read.
 
-## Contract
+## Safety properties
 
-- **Read-only, fail closed.** Only statements whose first token is `SELECT`,
-  `WITH`, `SHOW`, `DESCRIBE` or `EXPLAIN` are submitted. Anything else —
-  `INSERT`, `DELETE`, `CALL`, `GRANT`, a trailing `; INSERT ...` smuggled in
-  comments — is refused locally before any request. The session role's
-  grants are the real limit; this guard prevents accidents, not privilege.
-- **Multi-partition results** are fetched automatically. Partition 0 arrives
-  inline in the submit response; partitions 1..N are fetched via
-  `?partition=` and stitched in order.
-- **Async statements** (HTTP 202) are polled until completion and cancelled
-  at the deadline when `--timeout` elapses.
-- **Requests are hardened:** HTTPS to `<account>.snowflakecomputing.com` only
-  (the account string is validated), certificate verification on, redirects
-  refused, at most one retry for network errors / 429 / 5xx and none for auth
-  failures.
-- **JSON output types:** the SQL API returns every value as text. `--coerce`
-  turns FIXED/REAL into numbers and BOOLEAN into true/false; TEXT, dates and
-  timestamps stay strings. NULL is JSON `null` in either mode.
+- Credentials stay in memory; nothing is written to disk. TLS verification is on, redirects are refused, and requests go only to the validated account host.
+- `query` accepts one `SELECT`, `WITH`, `SHOW`, `DESCRIBE` or `EXPLAIN` statement. A client-side scan refuses writes, DDL, `CALL`, multiple statements, `SYSTEM$` functions (for example `SYSTEM$CANCEL_QUERY`) and sequence `NEXTVAL`/`GETNEXTVAL`, however they are cased, quoted or commented, and the request also sets `MULTI_STATEMENT_COUNT=1`. **This is a guard, not a security boundary.** It cannot see side effects of user-defined or external functions, so use a role that only has read privileges.
+- A statement on stdin must be valid UTF-8 and at most 1 MiB; anything else is refused before any request is made.
+- Row output is capped (`--limit`) with `ROWS_PER_RESULTSET`, and the server cancels a statement after `--timeout` seconds. Only the first result partition is read: if the server reports more rows or partitions than were returned, every format says the result is PARTIAL (`"partial": true` and `"truncated": true` in JSON, a note on stderr for CSV) instead of presenting it as complete.
+- Requests carry `QUERY_TAG=flux-snowflake-tool` so they are easy to find in query history.
+- Names for `list`, `--database` and `--schema` must be plain or double-quoted identifiers and are never spliced into SQL as free text. In the request context a plain name is upper-cased and a double-quoted name keeps its case, without the quotes.
+- `check` errors never echo the server message; `query` and `list` show a sanitized, truncated server message so SQL errors are usable. Control characters are escaped in table output.
 
-## Exit codes
+## Differences from the Python tools
 
-| Code | Meaning |
-|---|---|
-| 0 | Success |
-| 2 | Configuration: missing required env var, or the key failed format validation |
-| 3 | Query or auth failure: HTTP error, Snowflake error, refusal, timeout |
+Not a line-for-line port. Compared with the earlier `bin/snow` script and the skill's checker:
+
+- A malformed `SNOWFLAKE_PRIVATE_KEY_PEM` is an error even when the DER variable is valid.
+- Results are limited to the first partition and flagged PARTIAL; the Python `bin/snow` fetched all partitions.
+- No async-statement polling, no `--role`/`--warehouse` flags (use the environment variables), no TSV output and no `--coerce`; values are returned as text. Output formats are `table`, `json` and `csv`.
+- `check` replaces `snow test`; `list` is new.
 
 ## Troubleshooting
 
 | Output | Likely cause | Action |
 |---|---|---|
-| `http=401 snowflake_code=390144` | JWT rejected: key not registered for this user, wrong account/user, or clock skew | Check the key's public half is assigned to this user and the account is right. Do not retry in a loop. |
-| `config: FAIL private key is not PKCS8` | Wrong key format (PKCS1, encrypted, or base64 of PEM text) | Regenerate as unencrypted PKCS8; prefer the B64 DER variable. |
-| `SQL compilation error ... invalid identifier` | Column name or session context (`--db`/`--schema`) is wrong | `snow sql "SHOW COLUMNS IN <table>"` first; warehouse models often use `NK_`/`SK_` naming. |
-| `Object ... does not exist or not authorized` | Missing grant, or dev-clone refresh dropped a custom schema | Check grants; rebuild the schema. |
-| Refused: `starts with 'INSERT'` | Intentional — the CLI is read-only | Use dbt or an authorized client for writes. |
-| Empty output, exit 0 | The query genuinely returned zero rows | Filters (`_storage = '...'`, storage-scoped schemas) often explain it. |
+| `390144` or HTTP 401 on `check --live` | JWT rejected: key not registered for this user, wrong account or user, or clock skew | Check the key's public half is assigned to this user and the account is right. Do not retry in a loop. |
+| `[error]` about key format | PKCS1, encrypted, EC or public key, or base64 of PEM text | Regenerate as unencrypted PKCS8; prefer the B64 DER variable. |
+| `invalid identifier` | Wrong column name or session context | `flux-snowflake-tool list columns <db.schema.table>` first. |
+| `does not exist or not authorized` | Missing grant, or the object was dropped by a clone refresh | Check grants. |
+| `refused:` | Intentional: the statement is not read-only | Use dbt or an authorized client for writes. |
+| `PARTIAL` in the footer | The server returned more rows than the first partition | Narrow the query or add a filter. |
+| Empty output, exit 0 | The query returned zero rows | Check filters and the database/schema context. |
+
+## Development
+
+```sh
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
+
+Tests are offline: HTTP is replaced by a fake transport and keys are generated at test time.
 
 ## Related
 
-- **[flux-snowflake-env][skill]** — the env-var connection skill this tool
-  shares auth with; its check script covers offline format validation and a
-  `--check-database` object/privilege probe, which this tool deliberately
-  does not duplicate.
-- **snowflake-stub** — answers Snowflake.Data driver wire calls with fixture
-  rows for local app development; unrelated code, same author.
+- [mazz-flux-skills](https://github.com/mazzdevs/mazz-flux-skills): the `flux-snowflake-env` skill that shares this tool's auth rules.
+- Docs page: https://andrew-mazzola.pages.dutchie.tools/flux-snowflake-tool/
