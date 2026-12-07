@@ -14,11 +14,9 @@ deliberately the third:
 
 | Path | Auth | Fits |
 |---|---|---|
-| `snow` CLI with `externalbrowser` (the [snowflake skill][snow-skill]) | Human SSO | A person at a laptop |
+| `snow` CLI with `externalbrowser` (the dutchie data plugin's snowflake skill) | Human SSO | A person at a laptop |
 | Guardian OAuth `snowflake` MCP tool | Flux consent flow | Interactive queries through an agent gateway |
 | **flux-snowflake-tool** (this repo) | Key-pair JWT from env vars | Headless agents, scripts, CI-style checks |
-
-[snow-skill]: https://github.com/dutchie-cclaude-plugins/dutchie-claude-plugins-edge
 
 Auth and key handling follow [mazz-flux-skills flux-snowflake-env][skill]
 verbatim: unencrypted PKCS8 RSA keys only (`SNOWFLAKE_PRIVATE_KEY_B64_DER`
