@@ -236,7 +236,7 @@ class Client:
             raise QueryError(f"sql: FAIL http={resp.status_code} snowflake_code={code} {msg[:300]}")
         doc = resp.json()
         md = doc.get("resultSetMetaData", {})
-        row_type = [c["name"] for c in md.get("rowType", [])]
+        row_type = [(c["name"], c.get("type", "TEXT")) for c in md.get("rowType", [])]
         partitions = md.get("partitionInfo", [])
         rows = doc.get("data", [])
         if len(partitions) > 1:
@@ -253,18 +253,36 @@ class Client:
         return rows[:max_rows], row_type
 
 
+def _coerce(value, col_type):
+    if value is None:
+        return None
+    t = (col_type or "TEXT").upper()
+    try:
+        if t == "FIXED":
+            return int(value) if re.fullmatch(r"-?\d+", value) else float(value)
+        if t == "REAL":
+            return float(value)
+        if t == "BOOLEAN":
+            return value.lower() == "true"
+    except ValueError:
+        pass
+    return value
+
+
 def cmd_sql(args):
     rows, row_type = Client().sql(
         args.statement, role=args.role, warehouse=args.warehouse,
         database=args.database, schema=args.schema,
         timeout=args.timeout, max_rows=args.max_rows)
+    names = [n for n, _ in row_type]
     if args.json:
-        out = [dict(zip(row_type, r)) for r in rows]
-        for rec in out:
-            print(json.dumps(rec))
+        for r in rows:
+            if args.coerce:
+                r = [_coerce(v, t) for v, (_, t) in zip(r, row_type)]
+            print(json.dumps(dict(zip(names, r))))
     else:
-        if args.header and row_type:
-            print("\t".join(row_type))
+        if args.header and names:
+            print("\t".join(names))
         for r in rows:
             print("\t".join("" if v is None else str(v) for v in r))
     return 0
@@ -286,6 +304,8 @@ def main(argv=None):
     q.add_argument("--timeout", type=int, default=120, help="statement timeout, seconds (default 120)")
     q.add_argument("--max-rows", type=int, default=10000)
     q.add_argument("--json", action="store_true", help="one JSON object per row")
+    q.add_argument("--coerce", action="store_true",
+                   help="with --json: FIXED/REAL to numbers, BOOLEAN to true/false")
     q.add_argument("--no-header", dest="header", action="store_false")
     q.set_defaults(func=cmd_sql)
 

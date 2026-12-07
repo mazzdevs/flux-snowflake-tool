@@ -23,13 +23,14 @@ Flux/VAPE instances). No other dependencies.
 snow test          # live auth smoke: SELECT 1 + role/warehouse/user match env
 snow sql "SELECT CURRENT_ROLE()"                          # read-only query, TSV
 snow sql "..." --db DUTCHIE --schema MODELS --json        # one JSON object per row
+snow sql "..." --json --coerce                            # FIXED/REAL -> numbers, BOOLEAN -> bool
 snow sql "SHOW COLUMNS IN mydb.myschema.mytable"          # metadata works too
 ```
 
 Options for `sql`: `--db`, `--schema`, `--role`, `--warehouse/--wh` (default
 from `SNOWFLAKE_ROLE` / `SNOWFLAKE_WAREHOUSE` / `SNOWFLAKE_DEV_DATABASE`),
 `--timeout SECONDS` (statement timeout, default 120), `--max-rows N`
-(default 10000), `--json`, `--no-header`.
+(default 10000), `--json`, `--coerce`, `--no-header`.
 
 ## Contract
 
@@ -43,4 +44,6 @@ from `SNOWFLAKE_ROLE` / `SNOWFLAKE_WAREHOUSE` / `SNOWFLAKE_DEV_DATABASE`),
 - **Async statements** (HTTP 202) are polled to completion and cancelled at
   the deadline.
 - All values arrive as strings — the SQL API returns everything as text.
-  Cast in SQL or coerce downstream.
+  `--coerce` converts FIXED/REAL to numbers and BOOLEAN to true/false
+  in `--json` output; TEXT, dates and timestamps stay strings. NULL is
+  JSON null in either mode.
